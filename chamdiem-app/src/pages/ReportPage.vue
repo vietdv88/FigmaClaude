@@ -4,18 +4,16 @@
       <div class="page-header__left">
         <h1 class="page-header__title h2">Tổng quan</h1>
         <!-- Báo cáo theo vai trò: PD → chỉ PD · BA → chỉ BA · vai trò khác → cả hai -->
-        <div v-if="roleTabs.length > 1" class="role-switch" role="tablist" aria-label="Báo cáo của">
-          <button v-for="r in roleTabs" :key="r" type="button" class="role-switch__btn" :class="{ 'role-switch__btn--on': role === r }" role="tab" :aria-selected="role === r" @click="role = r">Báo cáo {{ r }}</button>
-        </div>
+        <AppSegmented v-if="roleTabs.length > 1" class="hdr-seg" :options="roleOptions" v-model="role" aria-label="Báo cáo của" />
       </div>
-      <div class="page-header__right">
+      <div v-show="!(role === 'PD' && pdTab !== 'score')" class="page-header__right">
         <!-- Tháng: lùi / tiến nhanh từng tháng, vẫn xổ chọn được -->
         <div class="month-nav">
           <button class="btn-icon btn-icon--outline" type="button" v-tip="'Tháng trước'" aria-label="Tháng trước" @click="month = shiftMonth(month, -1)"><TIcon name="chevron-left" /></button>
           <AppCombobox :clearable="false" v-model="month" class="hdr-box" :options="monthOptions" icon-left="calendar" />
           <button class="btn-icon btn-icon--outline" type="button" v-tip="'Tháng sau'" aria-label="Tháng sau" :disabled="month >= thisMonth" @click="month = shiftMonth(month, 1)"><TIcon name="chevron-right" /></button>
         </div>
-        <AppCombobox :clearable="false" v-model="projectFilter" class="hdr-box hdr-box--wide" :options="projectOptions" />
+        <ProjectCombobox :clearable="false" v-model="projectFilter" class="hdr-box hdr-box--wide" :projects="scopeProjects" all-label="Tất cả dự án" :all-value="ALL" />
       </div>
     </div>
 
@@ -25,6 +23,10 @@
       <ClosingReminder v-if="role === 'PD'" />
       <TodayPanel v-if="role === 'PD'" />
       <FavProjects />
+      <!-- Báo cáo PD chia 3 mục (đổi nội dung → Tab): Điểm tháng · Năng suất & dự báo · Hoạt động dự án — mỗi lúc chỉ 1 mục, đỡ rối -->
+      <AppTabs v-if="pdTabs.length > 1" class="rep-tabs" :items="pdTabs" v-model="pdTab" aria-label="Nội dung báo cáo PD" />
+      <InsightsPanel v-if="pdTab !== 'score'" :part="pdTab" />
+      <div v-show="pdTab === 'score'" class="rep-sec">
       <div class="kpi-row kpi-row--5">
         <div v-for="k in kpis" :key="k.label" class="kpi-card">
           <div class="kpi-card__head">
@@ -72,6 +74,7 @@
           @column-filter="summaryView.onFilter"
         />
         <div v-if="!summaryRows.length" class="empty-state">Chưa có PD nào trong phạm vi xem.</div>
+      </div>
       </div>
 
     </div>
@@ -173,10 +176,11 @@ import TodayPanel   from '../components/TodayPanel.vue'
 import ClosingReminder from '../components/ClosingReminder.vue'
 import { sumBy } from '@mds/utils/tableTotals.js'
 import AppCombobox  from '@mds/components/AppCombobox.vue'
+import ProjectCombobox from '../components/ProjectCombobox.vue'
 import { seesAllPd, viewsAllPd, reportRoleTabs,
   db, currentUser, isAdmin, myProjects, myTeam, projectById, userById, userName as baseName, membersOf, isManagerOf, managerIdsOf, primaryProjectIdsOf,
   canSeeTask, canSeeReportOf, canClosePd, canReopenPd, closingFor,
-  monthParams, pdParams, pdWorkingDays, ensureMonthTasks, knownTaskMonths, performerSet, taskById, pdMonthTasks, leadItemsFor, isPdLead } from '../store/db.js'
+  monthParams, pdParams, pdWorkingDays, ensureMonthTasks, knownTaskMonths, performerSet, taskById, pdMonthTasks, leadItemsFor, isPdLead, projectCell, projectTag } from '../store/db.js'
 import { backend } from '../store/api.js'
 import {
   QUALITY_RATINGS, computeScore, computeFinalScore, countsInMonth, expectedScore, achievementRate,
@@ -188,6 +192,10 @@ import { currentTheme } from '@mds/theme.js'
 import { ratingChartColors } from '../store/ratingColors.js'
 import { chartColors } from '@mds/utils/chartColors.js'
 import BaReportPanel from '../components/BaReportPanel.vue'
+import InsightsPanel from '../components/InsightsPanel.vue'
+import AppSegmented from '@mds/components/AppSegmented.vue'
+import AppTabs from '@mds/components/AppTabs.vue'
+import { insights, loadInsights } from '../store/insights.js'
 import FavProjects from '../components/FavProjects.vue'
 import UpcomingTasks from '../components/UpcomingTasks.vue'
 import { userPref } from '../store/userPrefs.js'
@@ -195,6 +203,17 @@ const rolePref = userPref('report-role', 'PD')
 const roleTabs = computed(() => reportRoleTabs())   // + bộ phận mình là Quản trị PD / BA
 const role = computed({ get: () => (roleTabs.value.includes(rolePref.value) ? rolePref.value : roleTabs.value[0]), set: v => { rolePref.value = v } })
 import { downloadCsv } from '../store/csv.js'
+const roleOptions = computed(() => roleTabs.value.map(r => ({ value: r, label: 'Báo cáo ' + r })))
+/* Mục của báo cáo PD: chỉ hiện mục có dữ liệu cho người xem (Quản trị: cả 3 · quản lý trực tiếp: Điểm tháng + Năng suất nhóm mình) */
+const pdTabPref = userPref('report-pd-tab', 'score')
+const pdTabs = computed(() => [
+  { value: 'score', label: 'Điểm tháng' },
+  ...(insights.data?.throughput ? [{ value: 'throughput', label: 'Năng suất & dự báo' }] : []),
+  ...(insights.data?.anomaly ? [{ value: 'anomaly', label: 'Bất thường' }] : []),
+  ...(insights.data?.activity ? [{ value: 'activity', label: 'Hoạt động dự án' }] : []),
+])
+const pdTab = computed({ get: () => (pdTabs.value.some(t => t.value === pdTabPref.value) ? pdTabPref.value : 'score'), set: v => { pdTabPref.value = v } })
+onMounted(loadInsights)
 
 /* Người đã bị xóa nhưng còn bản chốt → vẫn hiện để Quản trị mở chốt */
 const userName = id => baseName(id) || (id ? 'Người dùng đã xóa' : '')
@@ -222,7 +241,6 @@ const scopeProjects = computed(() => {
   db.tasks.forEach(t => canSeeTask(t) && ids.add(t.projectId))
   return db.projects.filter(p => ids.has(p.id))
 })
-const projectOptions = computed(() => [{ value: ALL, label: 'Tất cả dự án' }, ...scopeProjects.value.map(p => ({ value: p.id, label: p.name }))])
 const inFilter = pid => projectFilter.value === ALL || pid === projectFilter.value
 
 /** Xem trọn điểm của PD (mọi dự án → có điểm kỳ vọng, tỷ lệ đạt): chính mình, quản lý trực tiếp, Quản trị.
@@ -332,7 +350,7 @@ const summaryCols = computed(() => [
   { key: 'target',     label: 'Kỳ vọng level',     width: 130, align: 'right' },
   { key: 'effort',     label: 'Effort (%)',        width: 110, align: 'right' },
   { key: 'lead',       label: 'Quản lý trực tiếp', width: 190 },
-  { key: 'primary',    label: 'Dự án phụ trách',   width: 190 },
+  { key: 'primary',    label: 'Dự án phụ trách',   type: 'tag', maxTags: 2, width: 190 },
 ])
 const RATING_COLOR = { ...Object.fromEntries(QUALITY_RATINGS.map(r => [r.value, r.color])), 'Chưa đánh giá': 'neutral' }
 const hide = (s, v) => (s.full ? v : '–')
@@ -347,7 +365,7 @@ const summaryRows = computed(() => summary.value.map((s, i) => ({
   rate: s.rate == null ? null : { label: s.rate + '%', color: rateColor(s.rate) },
   _rate: s.rate ?? -1,
   lead: managerIdsOf(userById(s.pdId)).map(userName).join(', '),
-  primary: primaryProjectIdsOf(userById(s.pdId)).map(id => projectById(id)?.name).filter(Boolean).join(', '),
+  primary: primaryProjectIdsOf(userById(s.pdId)).map(projectById).filter(Boolean).map(p => projectTag(p)),
   ratings: sortRatingKeys(Object.keys(s.ratings)).map(k => ({ label: `${k}: ${s.ratings[k]}`, color: RATING_COLOR[k] ?? 'neutral' })),   // Rất hài lòng · Không hài lòng · Chưa đánh giá · Hài lòng
 })))
 const summaryView = useTableView(summaryRows, {
@@ -401,7 +419,7 @@ const detailCols = computed(() => {
     { key: 'businessLevel', label: 'Hệ số nghiệp vụ',   width: 150 },
     { key: 'solutionBy',    label: 'Người đưa giải pháp', width: 170 },
     { key: 'screens',       label: 'Màn chính / phụ',   width: 140, align: 'right' },
-    { key: 'project',       label: 'Dự án',             width: 170 },
+    { key: 'project',       label: 'Dự án',             type: 'avatar-text', avatarSquare: true, width: 170 },
   ]
 })
 const detailRows = computed(() => [...(selected.value?.tasks ?? [])]
@@ -410,7 +428,7 @@ const detailRows = computed(() => [...(selected.value?.tasks ?? [])]
     id: t.id,
     pbi: t.pbi ?? '',
     content: t.content,
-    project: projectById(t.projectId)?.name,
+    project: projectCell(projectById(t.projectId)),
     completedDate: formatDate(t.completedDate),
     complexity: t.complexity,
     businessLevel: t.businessLevel || DEFAULT_BUSINESS,
@@ -430,7 +448,7 @@ function exportCsv() {
     ['Nhân viên', 'Tài khoản', 'Chốt điểm', 'Điểm', 'Tổng số lượng màn hình', 'Tổng số PBI', 'Số ngày làm việc thực tế trong tháng',
       'Điểm kỳ vọng level mới', 'Effort (%)', 'Điểm kỳ vọng theo effort và ngày làm việc', 'Tỷ lệ đạt (%)', 'Quản lý trực tiếp', 'Dự án phụ trách'],
     summaryView.processed.value.map(r => [r.pd.text, r.pd.subtext, r.closed.label, r.final, r.screens, r.pbis, r.actualDays, r.target, r.effort,
-      r.expected, r.rate?.label?.replace('%', '') ?? '', r.lead, r.primary]))
+      r.expected, r.rate?.label?.replace('%', '') ?? '', r.lead, r.primary.map(t => t.label).join(', ')]))
 }
 
 /* ── Biểu đồ ── */
@@ -497,10 +515,13 @@ onBeforeUnmount(() => {
 })
 watch([summary, countedTasks], renderCharts)
 watch(currentTheme, () => nextTick(renderCharts))
-watch(role, v => { if (v === 'PD') nextTick(() => { onResize(); renderCharts() }) })   // biểu đồ PD vẽ lại khi quay về tab PD   // đổi theme → vẽ lại theo màu mới
+watch([role, pdTab], ([v, t]) => { if (v === 'PD' && t === 'score') nextTick(() => { onResize(); renderCharts() }) })   // biểu đồ PD vẽ lại khi quay về tab PD   // đổi theme → vẽ lại theo màu mới
 </script>
 
 <style scoped>
+.hdr-seg { margin-left: 8px; }   /* sát tiêu đề trang: 8px gap + 8px = 16px */
+.rep-tabs { flex-shrink: 0; }   /* content-wrapper là flex cột có chiều cao cố định → không để Tab bị co về 0 */
+.rep-sec { flex-shrink: 0; display: flex; flex-direction: column; gap: var(--card-col-gap); }
 .role-switch { display: inline-flex; margin-left: 8px; padding: 2px; gap: 2px; border-radius: var(--radius-default); background: var(--bg-neutral-light); }   /* sát tiêu đề trang: 8px gap + 8px = 16px */
 .role-switch__btn { font-weight: var(--fw-semibold); height: calc(var(--btn-height) - 4px); padding: 0 12px; border: none; border-radius: calc(var(--radius-default) - 2px); background: transparent;
   font-family: inherit; font-size: var(--text-body); color: var(--text-primary); cursor: pointer; white-space: nowrap; }
@@ -518,7 +539,7 @@ watch(role, v => { if (v === 'PD') nextTick(() => { onResize(); renderCharts() }
 .pdp-pdview__item--on { background: var(--bg-brand-light); border-left-color: var(--stroke-brand); }
 .pdp-pdview__item--on .pdp-pdview__name { color: var(--text-brand); }
 .pdp-pdview__avatar { width: 32px; height: 32px; flex-shrink: 0; border-radius: var(--radius-pill); display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: var(--fw-semibold); }
-.pdp-pdview__text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.pdp-pdview__text { display: flex; flex-direction: column; gap: 0; min-width: 0; }
 .pdp-pdview__name { font-size: var(--text-body); font-weight: var(--fw-semibold); color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pdp-pdview__sub { font-size: var(--text-body); color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pdp-pdview__empty { padding: 8px 12px; font-size: var(--text-body); color: var(--text-secondary); }
@@ -568,7 +589,7 @@ watch(role, v => { if (v === 'PD') nextTick(() => { onResize(); renderCharts() }
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: var(--card-py) var(--card-px) var(--card-gap);
 }
-.table-card__title { display: flex; flex-direction: column; gap: 2px; }
+.table-card__title { display: flex; flex-direction: column; gap: 0; }   /* cặp title + hint: padding --pair-pad (style.css), không gap */
 .table-card__hint { font-size: var(--text-body); line-height: var(--text-body-lh); color: var(--text-secondary); }
 
 .pd-detail-stats { padding: 0 var(--card-px) var(--card-gap); }
